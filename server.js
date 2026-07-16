@@ -48,10 +48,12 @@ const EXT_BY_MIME = {
   "image/webp": ".webp",
 };
 
-// Create uploads directory if it doesn't exist (runs once on startup)
-if (!fs.existsSync(UPLOADS_DIR)) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-}
+// NOTE: the uploads directory is created on demand by the upload handlers below
+// (their mkdirSync(..., { recursive: true }) creates this parent for free).
+// It is deliberately NOT created at module scope: on a serverless host the
+// deployment bundle is read-only, so an unconditional mkdirSync here throws
+// EROFS during module import and takes the whole function down before a single
+// route can run.
 
 // Middleware: Enable CORS (browsers can POST from file://)
 app.use(cors());
@@ -62,6 +64,41 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, "treeview")));
 // Panorama photos for dorm tours (served at /dormPhotos/...)
 app.use("/dormPhotos", express.static(path.join(__dirname, "dormPhotos")));
+
+// === GET /api/health ===
+// Registered ahead of the DB gate below: a health check has to stay reachable
+// when Mongo is down — reporting that is its job.
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, mongo: isConnected() ? "connected" : "disconnected" });
+});
+
+// === GET /api/mapbox-token ===
+// Serves the Mapbox public token to the frontend so it stays out of source
+// control. Also ahead of the DB gate — it reads an env var and touches no
+// collection, so a Mongo outage shouldn't take the map down with it.
+app.get("/api/mapbox-token", (_req, res) => {
+  const token = process.env.MAPBOX_TOKEN;
+  if (!token || token === "YOUR_MAPBOX_TOKEN_HERE") {
+    return res.status(503).json({ error: "MAPBOX_TOKEN is not configured" });
+  }
+  res.json({ token });
+});
+
+// Gate the remaining /api routes behind a live DB connection. Previously the
+// connection was opened once in start() before listen(); under a serverless
+// runtime there is no startup phase, so each invocation has to ensure the
+// (cached) connection itself. Failing here returns a 503 instead of crashing
+// the function.
+app.use("/api", async (_req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (err) {
+    console.error("[db unavailable]", err.message);
+    res.status(503).json({ success: false, error: "Database unavailable" });
+  }
+});
+
 app.use("/api", apiRouter);
 
 // Configure multer for file uploads
@@ -319,22 +356,6 @@ app.get("/api/uploads/:uploadId/photos/:filename", async (req, res) => {
   res.sendFile(filePath);
 });
 
-// === GET /api/mapbox-token ===
-// Serves the Mapbox public token to the frontend so it stays out of source control
-app.get("/api/mapbox-token", (req, res) => {
-  const token = process.env.MAPBOX_TOKEN;
-  if (!token || token === "YOUR_MAPBOX_TOKEN_HERE") {
-    return res.status(503).json({ error: "MAPBOX_TOKEN not configured in .env" });
-  }
-  res.json({ token });
-});
-
-// === GET /api/health ===
-// Simple health check: confirms the server is alive and reports DB status
-app.get("/api/health", (req, res) => {
-  res.json({ ok: true, mongo: isConnected() ? "connected" : "disconnected" });
-});
-
 // === Startup ===
 async function ensureSeeded() {
   const count = await Dorm.countDocuments();
@@ -375,4 +396,26 @@ async function start() {
   });
 }
 
-start();
+// Config visibility without leaking values — booleans only.
+console.log({
+  hasMongoUri: Boolean(process.env.MONGODB_URI),
+  hasMapboxToken: Boolean(process.env.MAPBOX_TOKEN),
+  hasJwtSecret: Boolean(process.env.JWT_SECRET),
+  nodeEnv: process.env.NODE_ENV,
+});
+
+// Only bind a port when run directly (`node server.js`, i.e. local dev).
+// When imported — as api/index.js does on Vercel — export the app instead:
+// a serverless runtime supplies its own listener and expects a handler back.
+// Calling listen() unconditionally, and never exporting, is what made every
+// route (including /favicon.ico) fail with FUNCTION_INVOCATION_FAILED.
+if (require.main === module) {
+  start().catch((err) => {
+    // Without this, a rejected start() became an unhandled rejection and Node
+    // exited with a bare stack trace.
+    console.error("[startup failed]", err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = app;

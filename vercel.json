@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "builds": [
+    { "src": "api/index.js", "use": "@vercel/node" },
+    { "src": "treeview/**", "use": "@vercel/static" },
+    { "src": "dormPhotos/**", "use": "@vercel/static" }
+  ],
+  "routes": [
+    { "src": "/api/(.*)", "dest": "/api/index.js" },
+    { "src": "/dormPhotos/(.*)", "dest": "/dormPhotos/$1" },
+    { "src": "/", "dest": "/treeview/index.html" },
+    { "src": "/(.*)", "dest": "/treeview/$1" }
+  ]
+}
